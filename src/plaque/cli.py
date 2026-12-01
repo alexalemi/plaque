@@ -6,6 +6,7 @@ import logging
 import sys
 import time
 import webbrowser
+from io import StringIO
 from pathlib import Path
 from typing import Optional
 
@@ -22,13 +23,12 @@ def process_notebook(
 ) -> str:
     logger.info(f"Processing {input_path}")
 
-    input_path = Path(input_path)
+    input_path = Path(input_path).resolve()
+    processor.environment.set_notebook_path(input_path)
 
-    with open(input_path, "r") as f:
+    with open(input_path, "r", encoding="utf-8-sig") as f:
         source_content = f.read()
 
-    # Parse from the source content
-    from io import StringIO
     cells = list(parse_ast(StringIO(source_content)))
 
     cells = processor.process_cells(cells)
@@ -40,9 +40,10 @@ def process_notebook(
             image_dir,
             source_content=source_content,
             source_filename=input_path.name,
+            base_dir=input_path.parent,
         )
     else:
-        return format(cells, image_dir)
+        return format(cells, image_dir, base_dir=input_path.parent)
 
 
 @click.group()
@@ -96,6 +97,8 @@ def render(ctx, input, output, open_browser):
         # If output is a directory, create the HTML file with the input filename
         if output_path.is_dir():
             output_path = output_path / input_path.with_suffix(".html").name
+    # Running the notebook changes the working directory
+    output_path = output_path.resolve()
 
     try:
         # Get options from context
@@ -106,13 +109,13 @@ def render(ctx, input, output, open_browser):
         processor = Processor(use_dependency_tracking=use_dependency_tracking)
         html_content = process_notebook(input_path, processor)
 
-        with open(output_path, "w") as f:
+        with open(output_path, "w", encoding="utf-8") as f:
             f.write(html_content)
 
         click.echo(f"Generated: {output_path}")
 
         if open_browser:
-            webbrowser.open(f"file://{output_path.resolve()}")
+            webbrowser.open(output_path.as_uri())
 
     except Exception as e:
         click.echo(f"Error processing {input_path}: {e}", err=True)
@@ -148,6 +151,8 @@ def watch(ctx, input, output, open_browser):
         # If output is a directory, create the HTML file with the input filename
         if output_path.is_dir():
             output_path = output_path / input_path.with_suffix(".html").name
+    # Running the notebook changes the working directory
+    output_path = output_path.resolve()
 
     # Get options from context
     use_dependency_tracking = ctx.obj.get(
@@ -160,17 +165,16 @@ def watch(ctx, input, output, open_browser):
         """Regenerate HTML when file changes."""
         try:
             html_content = process_notebook(input_path, processor)
-            with open(output_path, "w") as f:
+            with open(output_path, "w", encoding="utf-8") as f:
                 f.write(html_content)
             logger.debug(f"Regenerated: {output_path}")
-
-            if open_browser:
-                webbrowser.open(f"file://{output_path.resolve()}")
         except Exception as e:
             click.echo(f"Error processing {input_path}: {e}", err=True)
 
     # Initial generation
     regenerate_html(str(input_path))
+    if open_browser and output_path.exists():
+        webbrowser.open(output_path.as_uri())
 
     # Set up file watcher
     watcher = FileWatcher(str(input_path), regenerate_html)

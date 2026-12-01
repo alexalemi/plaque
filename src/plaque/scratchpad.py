@@ -17,9 +17,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from IPython.core.interactiveshell import InteractiveShell
 
-from .environment import Environment, SilentDisplayHook
+from .environment import Environment
 from .iowrapper import NotebookStdout
 from .display import to_renderable
 from .api_formatter import to_ms

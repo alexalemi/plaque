@@ -57,8 +57,7 @@ x = 1
         cells = list(parse_ast(io.StringIO(content)))
         assert len(cells) == 1
         assert cells[0].type == CellType.MARKDOWN
-        # Note: AST parser doesn't handle markdown comment stripping like legacy parser
-        assert "This is a header" in cells[0].content
+        assert cells[0].content == "This is a header\nThis is content"
 
     def test_triple_double_quote_markdown(self):
         """Test triple double quote markdown."""

@@ -389,7 +389,8 @@ class TestScratchpadManager:
         manager.max_sessions = 3
 
         # Create more sessions than limit
-        sessions = [manager.create_session() for _ in range(5)]
+        for _ in range(5):
+            manager.create_session()
 
         # Should only keep max_sessions
         assert len(manager.sessions) == 3

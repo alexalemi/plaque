@@ -23,6 +23,9 @@ plt.plot([1, 2, 3, 4])
 plt.show()
 ```
 
+Under a plain `# %%`, prose comments followed by a blank line (or the end of
+the cell) also become a markdown cell. Commented-out code stays code.
+
 **Multiline comments (recommended):**
 ```python
 """
@@ -81,6 +84,11 @@ plaque serve notebook.py --port 5000 --open
 ```bash
 plaque watch notebook.py output.html --open
 ```
+
+### Relative Paths
+However plaque is launched, relative file paths, imports of neighbouring modules
+and `__file__` behave as if you ran `python notebook.py` from the notebook's own
+directory. Local images in markdown cells (`![](plot.png)`) are embedded.
 
 ## Live Updates and Output
 
@@ -236,7 +244,9 @@ When running `plaque serve`, Plaque exposes RESTful API endpoints that enable AI
 
 ### API Endpoints
 
-All API endpoints return JSON and include CORS headers for cross-origin access.
+All API endpoints return JSON. Any origin may read (GET), but requests that run
+code (POST, DELETE) are refused from other websites. When bound to localhost, they
+must also be addressed to localhost.
 
 #### List All Cells
 ```

@@ -658,7 +658,7 @@ class TestIPythonFeatures:
         env = Environment()
         cell = Cell(CellType.CODE, "%timeit 2 + 2", 1)
 
-        result = env.execute_cell(cell)
+        env.execute_cell(cell)
 
         # %timeit should execute without error
         assert cell.error is None
@@ -688,7 +688,7 @@ class TestIPythonFeatures:
         env = Environment()
         cell = Cell(CellType.CODE, "%%time\nsum(range(1000))", 1)
 
-        result = env.execute_cell(cell)
+        env.execute_cell(cell)
 
         assert cell.error is None
         # Output should contain timing information
@@ -748,7 +748,7 @@ results
         env = Environment()
         cell = Cell(CellType.CODE, "!echo 'hello from shell'", 1)
 
-        result = env.execute_cell(cell)
+        env.execute_cell(cell)
 
         assert cell.error is None
         assert "hello from shell" in cell.stdout
@@ -764,7 +764,7 @@ print("This should be captured")
             1,
         )
 
-        result = env.execute_cell(cell)
+        env.execute_cell(cell)
 
         assert cell.error is None
         # The output should be captured in the variable, not printed

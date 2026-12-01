@@ -36,6 +36,10 @@ re-evaluate expensive computations.
 
 Plaque supports two different styles for creating notebooks:
 
+Relative paths, imports of neighbouring modules and `__file__` resolve from the
+notebook's own directory, wherever you launch plaque from. Local images in
+markdown are embedded in the output.
+
 ### 1. Traditional Cell Markers
 
 Using `# %%` markers, similar to VS Code notebooks:
@@ -49,6 +53,7 @@ print(f"The answer is {x}")
 # # This is a markdown cell
 #
 # With support for:
+#
 # - Lists
 # - **Bold text**
 # - And more!
@@ -59,6 +64,9 @@ import matplotlib.pyplot as plt
 plt.plot([1, 2, 3], [1, 4, 9])
 plt.show()
 ```
+
+Under a plain `# %%`, prose comments followed by a blank line (or the end of the
+cell) also become a markdown cell. Commented-out code stays code.
 
 ### 2. Multiline Comments as Cells
 

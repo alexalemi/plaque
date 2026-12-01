@@ -31,9 +31,9 @@ class Cell:
     @property
     def is_template(self) -> bool:
         """F-string markdown cells: markdown whose text is computed by executing."""
-        return self.type == CellType.MARKDOWN and self.metadata.get(
+        return self.type == CellType.MARKDOWN and "f" in self.metadata.get(
             "string_prefix", ""
-        ).startswith("f")
+        )
 
     @property
     def is_code(self) -> bool:

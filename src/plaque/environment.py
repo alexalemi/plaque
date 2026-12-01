@@ -7,10 +7,12 @@ Provides a full IPython execution environment with support for:
 - Enhanced error formatting
 """
 
+import html
+import os
 import re
 import sys
-import io
 from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
 from typing import Any
 
 from IPython.core.interactiveshell import InteractiveShell
@@ -188,6 +190,28 @@ class Environment:
         # Execution counter
         self.counter = 0
 
+        self.notebook_path: Path | None = None
+
+    def set_notebook_path(self, path: str | Path) -> None:
+        """Make relative paths and imports resolve next to the notebook file.
+
+        Mirrors running ``python notebook.py`` from the notebook's directory.
+        This changes process-wide state, and only does so the first time it's
+        called for a given path, so a notebook's own os.chdir persists across
+        re-runs of other cells.
+        """
+        path = Path(path).resolve()
+        if path == self.notebook_path:
+            return
+        self.notebook_path = path
+
+        directory = str(path.parent)
+        os.chdir(directory)
+        if directory in sys.path:
+            sys.path.remove(directory)
+        sys.path.insert(0, directory)
+        self.shell.user_ns["__file__"] = str(path)
+
     @property
     def locals(self) -> dict:
         """Access to the user namespace (for compatibility)."""
@@ -214,8 +238,8 @@ class Environment:
         cell.error = None
         cell.stdout = ""
         cell.stderr = ""
-        cell.counter = self.counter
         self.counter += 1
+        cell.counter = self.counter
 
         # Reset display hook capture
         self.display_hook.reset_capture()
@@ -224,46 +248,41 @@ class Environment:
         stdout_buffer = NotebookStdout(sys.stdout)
         stderr_buffer = NotebookStdout(sys.stderr)
 
+        figure_capture = None
         try:
             result = None
 
             # Capture matplotlib plots during execution
             with capture_matplotlib_plots() as figure_capture:
-                try:
-                    with (
-                        redirect_stdout(stdout_buffer),
-                        redirect_stderr(stderr_buffer),
-                    ):
-                        # Execute the cell using IPython
-                        exec_result = self.shell.run_cell(
-                            cell.content,
-                            store_history=False,  # Don't store in IPython history
-                            silent=False,  # Allow result to be captured
-                        )
+                with (
+                    redirect_stdout(stdout_buffer),
+                    redirect_stderr(stderr_buffer),
+                ):
+                    # Execute the cell using IPython
+                    exec_result = self.shell.run_cell(
+                        cell.content,
+                        store_history=False,  # Don't store in IPython history
+                        silent=False,  # Allow result to be captured
+                    )
 
-                        # Capture any output
-                        cell.stdout = stdout_buffer.getvalue()
-                        cell.stderr = stderr_buffer.getvalue()
+                    # Capture any output
+                    cell.stdout = stdout_buffer.getvalue()
+                    cell.stderr = stderr_buffer.getvalue()
 
-                        # Check for errors
-                        if exec_result.error_before_exec:
-                            cell.error = self._format_error(exec_result.error_before_exec)
-                            return None
+                    # Check for errors
+                    if exec_result.error_before_exec:
+                        cell.error = self._format_error(exec_result.error_before_exec)
+                        return None
 
-                        if exec_result.error_in_exec:
-                            cell.error = self._format_error(exec_result.error_in_exec)
-                            return None
+                    if exec_result.error_in_exec:
+                        cell.error = self._format_error(exec_result.error_in_exec)
+                        return None
 
-                        # Get the result - IPython returns it in exec_result.result
-                        result = exec_result.result
-                        if result is None:
-                            # Also check our display hook
-                            result = self.display_hook.captured_result
-
-                except Exception as inner_e:
-                    # Clean up figures in case of exception
-                    figure_capture.close_figures()
-                    raise inner_e
+                    # Get the result - IPython returns it in exec_result.result
+                    result = exec_result.result
+                    if result is None:
+                        # Also check our display hook
+                        result = self.display_hook.captured_result
 
             # Use captured figures from the context manager
             if figure_capture.figures:
@@ -276,9 +295,6 @@ class Environment:
             elif result is not None:
                 cell.result = result
 
-            # Clean up matplotlib figures after processing
-            figure_capture.close_figures()
-
             return result
 
         except Exception as e:
@@ -289,12 +305,14 @@ class Environment:
             cell.error = self._format_error(e)
             return None
         finally:
+            if figure_capture is not None:
+                figure_capture.close_figures()
             # Close buffers
             stdout_buffer.close()
             stderr_buffer.close()
 
     def _format_error(self, error: Exception) -> str:
-        """Format an error for display.
+        """Format an error as HTML for display.
 
         Uses IPython's traceback formatting when available, converting
         ANSI color codes to HTML for colored display.
@@ -309,7 +327,7 @@ class Environment:
                 parts.append(f"\n  {error.text.rstrip()}")
                 if error.offset:
                     parts.append("  " + " " * (error.offset - 1) + "^")
-            return "\n".join(parts)
+            return html.escape("\n".join(parts), quote=False)
 
         # For other errors, use IPython's formatting if available
         try:
@@ -339,68 +357,10 @@ class Environment:
             pass
 
         # Fallback to simple error message
-        return f"{error_type}: {error_msg}"
+        return html.escape(f"{error_type}: {error_msg}", quote=False)
 
     def _is_matplotlib_return_value(self, result: Any) -> bool:
         """Check if result is a matplotlib return value that should be suppressed."""
-        if result is None:
-            return False
-
-        try:
-            # Check for common matplotlib return types
-            result_type = str(type(result))
-
-            # List of return values - check if it contains matplotlib objects
-            if isinstance(result, list) and result:
-                first_item_type = str(type(result[0]))
-                if any(
-                    mpl_type in first_item_type.lower()
-                    for mpl_type in [
-                        "matplotlib",
-                        "line2d",
-                        "text",
-                        "patch",
-                        "collection",
-                    ]
-                ):
-                    return True
-
-            # Direct matplotlib objects
-            if any(
-                mpl_type in result_type.lower()
-                for mpl_type in ["matplotlib", "axes", "figure"]
-            ):
-                return True
-
-            return False
-        except Exception:
-            return False
-
-
-# For backwards compatibility, provide eval/exec methods
-# Note: These bypass IPython and use plain Python execution
-class LegacyEnvironment:
-    """Legacy environment using plain Python exec/eval.
-
-    Provided for backwards compatibility. Prefer Environment for new code.
-    """
-
-    def __init__(self):
-        self.locals = {"__name__": "__main__"}
-        self.globals = self.locals
-        self.counter = 0
-
-    def eval(self, source):
-        import builtins
-        return builtins.eval(source, self.globals, self.locals)
-
-    def exec(self, source):
-        import builtins
-        return builtins.exec(source, self.globals, self.locals)
-
-    def compile(self, source, mode="exec"):
-        import builtins
-        try:
-            return builtins.compile(source, "<cell>", mode)
-        except SyntaxError as e:
-            return None, str(e)
+        if isinstance(result, (list, tuple)) and result:
+            result = result[0]
+        return type(result).__module__.split(".")[0] == "matplotlib"

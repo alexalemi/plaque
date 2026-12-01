@@ -6,6 +6,7 @@ from .dependency_analyzer import (
     build_dependency_graph,
     find_cells_to_rerun,
     detect_changed_cells,
+    match_cells,
 )
 
 import logging
@@ -56,35 +57,21 @@ class Processor:
         # Detect which cells have changed
         changed_cell_indices = detect_changed_cells(self.cells, cells)
 
-        if not changed_cell_indices and len(cells) == len(self.cells):
-            # No changes detected, copy over previous results
-            logger.debug("No changes detected, reusing previous results")
-            for i, cell in enumerate(cells):
-                if i < len(self.cells) and cell.is_code:
-                    cell.copy_execution(self.cells[i])
-            self.cells = cells
-            return cells
-
         # Find all cells that need to be rerun
         cells_to_rerun = find_cells_to_rerun(cells, changed_cell_indices)
 
-        logger.info(f"Changed cells: {[i + 1 for i in changed_cell_indices]}")
-        logger.info(f"Cells to rerun: {[i + 1 for i in cells_to_rerun]}")
+        logger.info(f"Changed cells: {[i + 1 for i in sorted(changed_cell_indices)]}")
+        logger.info(f"Cells to rerun: {[i + 1 for i in sorted(cells_to_rerun)]}")
 
         # Copy over results from unchanged cells
-        for i, cell in enumerate(cells):
-            if cell.is_code and i not in cells_to_rerun:
-                # This cell doesn't need to be rerun, copy previous result
-                if i < len(self.cells):
-                    cell.copy_execution(self.cells[i])
+        for new_index, old_index in match_cells(self.cells, cells).items():
+            if new_index not in cells_to_rerun:
+                cells[new_index].copy_execution(self.cells[old_index])
 
-        # Execute cells that need to be rerun, in dependency order
-        cells_to_rerun_sorted = sorted(cells_to_rerun)
-
-        for i in cells_to_rerun_sorted:
-            if i < len(cells) and cells[i].is_code:
-                logger.info(f"Executing cell {i + 1}")
-                self.environment.execute_cell(cells[i])
+        # Execute cells that need to be rerun, in notebook order
+        for i in sorted(cells_to_rerun):
+            logger.info(f"Executing cell {i + 1}")
+            self.environment.execute_cell(cells[i])
 
         self.cells = cells
         return cells

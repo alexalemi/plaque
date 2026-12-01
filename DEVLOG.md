@@ -15,6 +15,22 @@
  - [ ] Add other mime types (pdf, video)
 
 
+## 2026-12-01 (0.6.0)
+
+- Relative paths, sibling imports and `__file__` resolve from the notebook's
+  directory in `render`, `watch` and `serve`; local markdown images are embedded.
+- Markdown cells: `# %% [markdown]` strips comment prefixes and ends at code,
+  prose under a plain `# %%` becomes markdown, `#%%` is a marker, and unfinished
+  code no longer collapses the notebook into one cell.
+- Security: `/images/` no longer serves files outside its directory, and other
+  websites can no longer run code through the scratchpad API.
+- Dependency tracking: handles `x = x + 1`, `x += 1`, decorators, defaults, base
+  classes, lambdas and magics. Cells are aligned by content, so inserting a cell
+  doesn't rerun everything below it.
+- Execution counters start at 1, so the first cell no longer reports "pending".
+- Results: plotly figures are no longer suppressed, rich reprs reach the API, and
+  DataFrames always serialize to valid JSON.
+
 ## 2025-12-13
 
 Major rewrite of the execution engine to use IPython instead of plain Python exec/eval.

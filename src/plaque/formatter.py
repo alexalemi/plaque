@@ -3,12 +3,14 @@
 import base64
 import html
 import json
+import mimetypes
 import os
 import re
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import unquote, urlsplit
 
 from .cell import Cell, CellType
 from .display import to_renderable
@@ -69,9 +71,7 @@ def format_markdown(content: str) -> str:
             },
         )
 
-        html = md.convert(content)
-
-        return html
+        return md.convert(content)
 
     except ImportError:
         # Fallback to basic HTML conversion
@@ -101,8 +101,40 @@ def format_markdown(content: str) -> str:
         return "\n".join(formatted_paragraphs)
 
 
+def embed_local_images(content: str, base_dir: Optional[Path]) -> str:
+    """Inline images referenced by relative path as data URIs.
+
+    Keeps the HTML self-contained wherever it's written or served from.
+    Remote, absolute and missing images are left untouched.
+    """
+    if base_dir is None:
+        return content
+
+    def replace(match: re.Match) -> str:
+        url = urlsplit(html.unescape(match.group(3)))
+        if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
+            return match.group(0)
+        path = base_dir / unquote(url.path)
+        mime_type = mimetypes.guess_type(path.name)[0] or ""
+        if not mime_type.startswith("image/"):
+            return match.group(0)
+        try:
+            data = base64.standard_b64encode(path.read_bytes()).decode()
+        except (OSError, ValueError):
+            return match.group(0)
+        quote = match.group(2)
+        return f"{match.group(1)}{quote}data:{mime_type};base64,{data}{quote}"
+
+    return re.sub(
+        r"(<img\b[^>]*?\ssrc\s*=\s*)([\"'])(.*?)\2", replace, content, flags=re.I
+    )
+
+
 def format_result(
-    result: Any, image_dir: Optional[Path] = None, cell_counter: Optional[int] = None
+    result: Any,
+    image_dir: Optional[Path] = None,
+    cell_counter: Optional[int] = None,
+    base_dir: Optional[Path] = None,
 ) -> str:
     """Format cell execution result by converting it to a renderable and then to HTML."""
     if result is None:
@@ -114,7 +146,7 @@ def format_result(
         case HTML(content):
             return content
         case Markdown(content):
-            return format_markdown(content)
+            return embed_local_images(format_markdown(content), base_dir)
         case Text(content):
             return f'<pre class="result-output">{escape_html(content)}</pre>'
         case PNG(content):
@@ -152,8 +184,14 @@ def format_result(
             return f'<pre class="result-output">{escape_html(str(renderable))}</pre>'
 
 
-def render_cell(cell: Cell, image_dir: Optional[Path] = None) -> str:
+def render_cell(
+    cell: Cell, image_dir: Optional[Path] = None, base_dir: Optional[Path] = None
+) -> str:
     """Render a single cell to HTML."""
+
+    def render_markdown(content: str) -> str:
+        return embed_local_images(format_markdown(content), base_dir)
+
     cell_id = f"cell-{cell.lineno}"
 
     if cell.type == CellType.CODE:
@@ -206,7 +244,7 @@ def render_cell(cell: Cell, image_dir: Optional[Path] = None) -> str:
         if cell.result is not None:
             html_parts.append('<div class="cell-output">')
             html_parts.append(
-                f'<div class="output-content">{format_result(cell.result, image_dir, cell.counter)}</div>'
+                f'<div class="output-content">{format_result(cell.result, image_dir, cell.counter, base_dir)}</div>'
             )
             html_parts.append("</div>")
 
@@ -224,7 +262,7 @@ def render_cell(cell: Cell, image_dir: Optional[Path] = None) -> str:
             )
 
         # Check if this is an f-string markdown cell
-        if cell.metadata.get("string_prefix", "").startswith("f"):
+        if cell.is_template:
             # Handle f-string markdown cells
             if cell.error:
                 # Show error for f-strings that failed to execute
@@ -246,17 +284,17 @@ def render_cell(cell: Cell, image_dir: Optional[Path] = None) -> str:
                     f'<div class="cell-counter" style="float: right; color: #888; font-family: monospace; font-size: 12px; padding: 0.5em;">{cell.counter}</div>'
                 )
                 html_parts.append(
-                    f'<div class="markdown-content" id="{cell_id}">{format_markdown(content)}</div>'
+                    f'<div class="markdown-content" id="{cell_id}">{render_markdown(content)}</div>'
                 )
             else:
                 # Fallback: show the original content
                 html_parts.append(
-                    f'<div class="markdown-content" id="{cell_id}">{format_markdown(cell.content)}</div>'
+                    f'<div class="markdown-content" id="{cell_id}">{render_markdown(cell.content)}</div>'
                 )
         else:
             # Regular markdown cell
             html_parts.append(
-                f'<div class="markdown-content" id="{cell_id}">{format_markdown(cell.content)}</div>'
+                f'<div class="markdown-content" id="{cell_id}">{render_markdown(cell.content)}</div>'
             )
 
         return "\n".join(html_parts)
@@ -270,7 +308,7 @@ def get_html_template() -> str:
     template_path = os.path.join(
         os.path.dirname(__file__), "templates", "notebook.html"
     )
-    with open(template_path, "r") as f:
+    with open(template_path, "r", encoding="utf-8") as f:
         return f.read()
 
 
@@ -279,6 +317,7 @@ def format(
     image_dir: Optional[Path] = None,
     source_content: Optional[str] = None,
     source_filename: Optional[str] = None,
+    base_dir: Optional[Path] = None,
 ) -> str:
     """Format cells into a complete HTML document.
 
@@ -287,8 +326,9 @@ def format(
         image_dir: Optional directory for saving images
         source_content: Optional Python source code to embed for download
         source_filename: Optional filename for the downloadable source
+        base_dir: Optional directory that relative image paths resolve against
     """
-    cell_html = "\n".join(render_cell(cell, image_dir) for cell in cells)
+    cell_html = "\n".join(render_cell(cell, image_dir, base_dir) for cell in cells)
     template = get_html_template()
 
     # Prepare source data for embedding
@@ -305,9 +345,14 @@ def format(
     # Generate ISO datetime for header
     generation_date = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    return (
-        template
-        .replace("{content}", cell_html)
-        .replace("{source_data}", source_data)
-        .replace("{generation_date}", generation_date)
+    # Substitute in one pass, so placeholders in the notebook itself are kept
+    values = {
+        "content": cell_html,
+        "source_data": source_data,
+        "generation_date": generation_date,
+    }
+    return re.sub(
+        r"\{(content|source_data|generation_date)\}",
+        lambda match: values[match.group(1)],
+        template,
     )

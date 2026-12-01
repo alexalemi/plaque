@@ -83,7 +83,7 @@ f"""# Hello {name}"""
         assert '<div class="markdown-content"' in html
         assert '<h1 id="hello-test">Hello Test</h1>' in html
         assert 'class="cell-counter"' in html
-        assert ">1<" in html  # Execution counter
+        assert ">2<" in html  # Execution counter
 
     def test_fstring_error_rendering(self):
         """Test f-string error rendering."""

@@ -67,9 +67,9 @@ def to_renderable(obj: Any, recursion_depth: int = 0) -> Renderable:
             elif mime_type == "text/plain":
                 return Text(data)
             elif mime_type == "image/png":
-                return PNG(base64.b64decode(data))
+                return PNG(base64.b64decode(data) if isinstance(data, str) else data)
             elif mime_type == "image/jpeg":
-                return JPEG(base64.b64decode(data))
+                return JPEG(base64.b64decode(data) if isinstance(data, str) else data)
             elif mime_type == "image/svg+xml":
                 return SVG(data)
         except Exception:
@@ -108,13 +108,15 @@ def _try_ipython_reprs(obj: Any) -> Optional[Renderable]:
     if hasattr(obj, "_repr_png_"):
         try:
             data = obj._repr_png_()
-            return PNG(base64.b64decode(data) if isinstance(data, str) else data)
+            if data:
+                return PNG(base64.b64decode(data) if isinstance(data, str) else data)
         except Exception:
             pass
     if hasattr(obj, "_repr_jpeg_"):
         try:
             data = obj._repr_jpeg_()
-            return JPEG(base64.b64decode(data) if isinstance(data, str) else data)
+            if data:
+                return JPEG(base64.b64decode(data) if isinstance(data, str) else data)
         except Exception:
             pass
     if hasattr(obj, "_repr_markdown_"):

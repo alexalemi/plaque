@@ -1,10 +1,12 @@
 """API formatter for converting Cell objects to JSON for agent consumption."""
 
 import base64
+import math
 from typing import Any, Dict, List, Optional
 from pathlib import Path
 
 from .cell import Cell, CellType
+from .display import to_renderable
 from .renderables import PNG, JPEG, SVG, HTML, JSON as JSONRenderable, Text, Markdown
 
 
@@ -17,6 +19,27 @@ def to_ms(timestamp: Optional[float]) -> Optional[int]:
     if timestamp is None:
         return None
     return int(timestamp * 1000)
+
+
+def _json_safe(value: Any) -> Any:
+    """Replace the floats JSON can't represent with None, recursively."""
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def format_cell_result(
+    cell: Cell, image_dir: Optional[Path] = None
+) -> Optional[Dict[str, Any]]:
+    """Convert a cell's result to a JSON-serializable format."""
+    if cell.result is not None and cell.is_template:
+        # A template's result is the rendered markdown text
+        return {"type": "text/markdown", "data": str(cell.result)}
+    return format_result(cell.result, image_dir, cell.counter)
 
 
 def format_result(
@@ -98,11 +121,12 @@ def format_result(
             "type": "dataframe",
             "shape": list(result.shape),
             "columns": list(result.columns),
-            "data": result.to_dict(orient="records"),
+            # NaN and infinity aren't valid JSON
+            "data": _json_safe(result.to_dict(orient="records")),
         }
 
     # Handle matplotlib figures
-    elif hasattr(result, "__class__") and "Figure" in result.__class__.__name__:
+    elif "Figure" in result.__class__.__name__ and hasattr(result, "savefig"):
         # Convert matplotlib figure to PNG
         import io
 
@@ -132,9 +156,12 @@ def format_result(
                 "data": base64.standard_b64encode(png_data).decode("utf-8"),
             }
 
-    # Default: convert to string representation
+    # Default: use the rich display methods, or else the string representation
     else:
-        return {"type": "text/plain", "data": str(result)}
+        renderable = to_renderable(result)
+        if isinstance(renderable, Text):
+            return {"type": "text/plain", "data": str(result)}
+        return format_result(renderable, image_dir, cell_counter, include_base64)
 
 
 def cell_to_json(
@@ -172,16 +199,7 @@ def cell_to_json(
             "stderr": cell.stderr,
         }
 
-        # Format the result
-        if cell.result is not None and cell.is_template:
-            # A template's result is the rendered markdown text
-            execution["result"] = {"type": "text/markdown", "data": str(cell.result)}
-        elif cell.result is not None:
-            execution["result"] = format_result(
-                cell.result, image_dir, cell.counter, include_base64=False
-            )
-        else:
-            execution["result"] = None
+        execution["result"] = format_cell_result(cell, image_dir)
 
         response["execution"] = execution
 

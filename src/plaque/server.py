@@ -11,15 +11,23 @@ import json
 import logging
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 import click
 
-
 from .watcher import FileWatcher
-from .api_formatter import cell_to_json, notebook_state_to_json, format_result, to_ms
+from .api_formatter import (
+    cell_to_json,
+    format_cell_result,
+    format_result,
+    notebook_state_to_json,
+    to_ms,
+)
 from .scratchpad import ScratchpadManager
 
 logger = logging.getLogger(__name__)
+
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 class ReusableTCPServer(socketserver.TCPServer):
@@ -83,10 +91,12 @@ class NotebookHTTPServer:
                         self.current_cells = self.processor.cells
 
                     # Inject auto-reload JavaScript
-                    html_content = self._inject_auto_reload_script(html_content)
-                    with open(self.html_path, "w") as f:
-                        f.write(html_content)
-                    self.last_update = time.time()
+                    last_update = time.time()
+                    html_content = self._inject_auto_reload_script(
+                        html_content, to_ms(last_update)
+                    )
+                    self.html_path.write_text(html_content, encoding="utf-8")
+                    self.last_update = last_update
                     logger.debug(f"Regenerated: {self.notebook_path.name}")
                 except Exception as e:
                     click.echo(
@@ -102,29 +112,21 @@ class NotebookHTTPServer:
             )
             self.watcher.start()
 
-            # Start HTTP server
-            original_cwd = os.getcwd()
-            os.chdir(temp_path)
+            # Start the HTTP server with a custom request handler
+            handler_class = self._create_request_handler()
 
-            try:
-                # Create custom handler for auto-reload functionality
-                handler_class = self._create_request_handler()
+            with ReusableTCPServer((self.bind, self.port), handler_class) as httpd:
+                # Use the bind address in the URL, but show localhost for 0.0.0.0
+                display_host = "localhost" if self.bind == "0.0.0.0" else self.bind
+                url = f"http://{display_host}:{self.port}/"
 
-                with ReusableTCPServer((self.bind, self.port), handler_class) as httpd:
-                    # Use the bind address in the URL, but show localhost for 0.0.0.0
-                    display_host = "localhost" if self.bind == "0.0.0.0" else self.bind
-                    url = f"http://{display_host}:{self.port}/"
+                click.echo(f"Serving {self.notebook_path.name} at {url}")
+                click.echo("Press Ctrl+C to stop")
 
-                    click.echo(f"Serving {self.notebook_path.name} at {url}")
-                    click.echo("Press Ctrl+C to stop")
+                if open_browser:
+                    webbrowser.open(url)
 
-                    if open_browser:
-                        webbrowser.open(url)
-
-                    httpd.serve_forever()
-            finally:
-                # Restore original working directory
-                os.chdir(original_cwd)
+                httpd.serve_forever()
 
         except ImportError as e:
             click.echo(f"Server dependencies not available: {e}", err=True)
@@ -145,12 +147,12 @@ class NotebookHTTPServer:
             shutil.rmtree(self.temp_dir)
             self.temp_dir = None
 
-    def _inject_auto_reload_script(self, html_content: str) -> str:
+    def _inject_auto_reload_script(self, html_content: str, last_update: int) -> str:
         """Inject auto-reload JavaScript into HTML content."""
         auto_reload_script = """
 <script>
 (function() {
-    let lastUpdate = Date.now();
+    const lastUpdate = __LAST_UPDATE__;
     
     function checkForUpdates() {
         fetch('/reload_check')
@@ -168,42 +170,64 @@ class NotebookHTTPServer:
     // Check for updates every 1 second
     setInterval(checkForUpdates, 1000);
 })();
-</script>"""
+</script>""".replace("__LAST_UPDATE__", str(last_update))
 
         # Inject the script before the closing </body> tag
-        if "</body>" in html_content:
-            return html_content.replace("</body>", f"{auto_reload_script}\n</body>")
-        else:
-            # If no </body> tag, append to the end
-            return html_content + auto_reload_script
+        head, body_end, tail = html_content.rpartition("</body>")
+        if body_end:
+            return f"{head}{auto_reload_script}\n{body_end}{tail}"
+        return html_content + auto_reload_script  # no </body>
 
     def _create_request_handler(self):
         """Create a custom HTTP request handler with auto-reload endpoint."""
         server_instance = self
 
         class NotebookRequestHandler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                # Serve from the temp dir; the working directory belongs to
+                # the notebook.
+                super().__init__(*args, directory=server_instance.temp_dir, **kwargs)
+
             def send_json_response(self, data: dict, status: int = 200):
                 """Helper method to send JSON responses."""
+                body = json.dumps(data, indent=2, default=str).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Cache-Control", "no-cache")
-                # CORS headers for agent access
+                # Other origins may read, but not run code
                 self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
                 self.end_headers()
-                self.wfile.write(json.dumps(data, indent=2).encode("utf-8"))
+                self.wfile.write(body)
+
+            def is_trusted_request(self) -> bool:
+                """Whether the request may execute code.
+
+                Browsers send an Origin header with cross-site requests, so this
+                stops other websites from running code through the scratchpad.
+                A server bound to loopback also insists on a loopback Host, which
+                stops DNS rebinding. Agents don't send an Origin.
+                """
+                host = self.headers.get("Host", "")
+                origin = self.headers.get("Origin")
+                if origin is not None and urlsplit(origin).netloc != host:
+                    return False
+                if server_instance.bind in LOOPBACK_HOSTS:
+                    return urlsplit(f"//{host}").hostname in LOOPBACK_HOSTS
+                return True
 
             def do_OPTIONS(self):
                 """Handle preflight CORS requests."""
                 self.send_response(200)
                 self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
                 self.end_headers()
 
             def do_POST(self):
                 """Handle POST requests (for scratchpad API)."""
+                if not self.is_trusted_request():
+                    self.send_json_response({"error": "Cross-origin request"}, 403)
+                    return
                 if self.path.startswith("/api/scratchpad"):
                     self.handle_scratchpad_post()
                 else:
@@ -211,6 +235,9 @@ class NotebookHTTPServer:
 
             def do_DELETE(self):
                 """Handle DELETE requests (for scratchpad sessions)."""
+                if not self.is_trusted_request():
+                    self.send_json_response({"error": "Cross-origin request"}, 403)
+                    return
                 if self.path.startswith("/api/scratchpad/session/"):
                     self.handle_scratchpad_delete()
                 else:
@@ -234,7 +261,8 @@ class NotebookHTTPServer:
                     self.wfile.write(json.dumps(response).encode("utf-8"))
                 elif self.path.startswith("/images/"):
                     # Serve images from the images directory
-                    image_filename = self.path[8:]  # Remove "/images/" prefix
+                    # (a flat directory: keep only the name, so "../" can't escape)
+                    image_filename = Path(unquote(urlsplit(self.path).path)).name
                     image_path = (
                         Path(server_instance.temp_dir) / "images" / image_filename
                     )
@@ -348,17 +376,9 @@ class NotebookHTTPServer:
                                     "stdout": cell.stdout,
                                     "stderr": cell.stderr,
                                 }
-                                if cell.result is not None:
-                                    from .api_formatter import format_result
-
-                                    output_data["result"] = format_result(
-                                        cell.result,
-                                        image_dir,
-                                        cell.counter,
-                                        include_base64=False,
-                                    )
-                                else:
-                                    output_data["result"] = None
+                                output_data["result"] = format_cell_result(
+                                    cell, image_dir
+                                )
                                 self.send_json_response(output_data)
                             else:
                                 self.send_json_response(
@@ -378,8 +398,6 @@ class NotebookHTTPServer:
 
                     # /api/search - Search cells by content
                     elif self.path.startswith("/api/search"):
-                        from urllib.parse import urlparse, parse_qs
-
                         query_components = parse_qs(urlparse(self.path).query)
                         search_query = query_components.get("q", [""])[0].lower()
 
@@ -463,12 +481,6 @@ class NotebookHTTPServer:
                     body = self.rfile.read(content_length).decode("utf-8") if content_length > 0 else "{}"
                     data = json.loads(body)
 
-                    image_dir = (
-                        Path(server_instance.temp_dir) / "images"
-                        if server_instance.temp_dir
-                        else None
-                    )
-
                     # POST /api/scratchpad/execute - Ephemeral execution
                     if self.path == "/api/scratchpad/execute":
                         code = data.get("code", "")
@@ -481,9 +493,8 @@ class NotebookHTTPServer:
 
                         # Format the result for JSON
                         if result.result is not None:
-                            response["result"] = format_result(
-                                result.result, image_dir, result.counter, include_base64=True
-                            )
+                            # Inline images: files are named after notebook cells
+                            response["result"] = format_result(result.result)
                         else:
                             response["result"] = None
 
@@ -517,9 +528,8 @@ class NotebookHTTPServer:
 
                         # Format the result for JSON
                         if result.result is not None:
-                            response["result"] = format_result(
-                                result.result, image_dir, result.counter, include_base64=True
-                            )
+                            # Inline images: files are named after notebook cells
+                            response["result"] = format_result(result.result)
                         else:
                             response["result"] = None
 

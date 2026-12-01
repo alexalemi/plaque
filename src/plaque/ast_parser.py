@@ -7,26 +7,28 @@ handle cell boundaries and extract cell content. It supports both traditional
 
 import ast
 import re
+import textwrap
+from dataclasses import dataclass, field
 from typing import TextIO, Generator, List, Tuple, Dict
 from .cell import Cell, CellType
 
 
-class CellBoundary:
-    """Represents a cell boundary in the source code."""
+# "# %%" starts a cell; "#%%" does too, unless it's a commented-out magic (#%%time)
+MARKER_RE = re.compile(r"# %%|#\s*%%(?=\s|\[|$)")
 
-    def __init__(
-        self,
-        line_no: int,
-        boundary_type: str,
-        title: str = "",
-        cell_type: CellType = CellType.CODE,
-        metadata: Dict[str, str] | None = None,
-    ):
-        self.line_no = line_no
-        self.boundary_type = boundary_type  # 'marker' or 'string'
-        self.title = title
-        self.cell_type = cell_type
-        self.metadata = metadata or {}
+
+@dataclass
+class CellBoundary:
+    """A cell boundary in the source code."""
+
+    line_no: int
+    boundary_type: str  # 'marker' or 'string'
+    title: str = ""
+    cell_type: CellType = CellType.CODE
+    metadata: Dict[str, str] = field(default_factory=dict)
+    # Only set for string boundaries
+    end_line: int = 0
+    content: str = ""
 
 
 class ASTParser:
@@ -71,10 +73,11 @@ class ASTParser:
             # %% Optional title [markdown] key1="val1" key2=val2
         """
         content = line.strip()
-        if not content.startswith("# %%"):
+        match = MARKER_RE.match(content)
+        if not match:
             raise ValueError(f"Invalid cell boundary line: {line}")
 
-        content = content[4:].strip()  # Remove "# %%" and whitespace
+        content = content[match.end() :].strip()  # Remove "# %%" and whitespace
 
         # Look for [cell_type] marker
         cell_type = CellType.CODE
@@ -113,11 +116,34 @@ class ASTParser:
         # Parse metadata
         metadata = {}
         if metadata_str:
-            for match in re.finditer(r'(\w+)=["\']?([^"^\']*)', metadata_str):
-                key, value = match.groups()
-                metadata[key] = value
+            pattern = r"""(\w+)=(?:"([^"]*)"|'([^']*)'|(\S+))"""
+            for match in re.finditer(pattern, metadata_str):
+                key, *values = match.groups()
+                metadata[key] = next(v for v in values if v is not None)
 
         return title, cell_type, metadata
+
+    @staticmethod
+    def _blame_line(lines: List[str], idx: int, msg: str) -> int:
+        """Find the line responsible for a syntax error reported at lines[idx].
+
+        An unfinished statement is reported on the one after it, which may be
+        a perfectly good markdown cell.
+        """
+        header = re.search(r"expected an indented block after .* on line (\d+)", msg)
+        if header:
+            return int(header.group(1)) - 1
+        if msg.startswith("expected 'except' or 'finally'"):
+            for i in range(idx - 1, -1, -1):
+                if re.match(r"\s*try\s*:", lines[i]):
+                    return i
+
+        prev = idx - 1
+        while prev >= 0 and not lines[prev].strip():
+            prev -= 1
+        if prev >= 0 and re.match(r"\s*@|.*\\\s*$", lines[prev]):
+            return prev
+        return idx
 
     @staticmethod
     def _parse_tolerant(source: str) -> ast.Module | None:
@@ -126,27 +152,30 @@ class ASTParser:
         IPython syntax (``%magic``, ``%%cell_magic``, ``!shell``, ``x = !cmd``,
         ``obj?``) and genuine syntax errors would otherwise make ``ast.parse``
         fail for the whole file. Since the AST is only used to locate cell
-        boundaries by line number, we repeatedly blank out the offending line
+        boundaries by line number, we repeatedly neutralize the offending line
         (keeping line numbers intact) and retry. Cell contents are still taken
         from the original source, so errors surface when the cell executes.
         """
-        lines = source.split("\n")
-        # Each line gets two chances: first replaced by `pass` (keeps indented
-        # blocks valid), then blanked entirely (fixes unexpected indents).
+        lines = source.replace("\0", " ").split("\n")
+        # Each line gets two chances: first replaced by a placeholder that keeps
+        # indented blocks valid, then blanked entirely (fixes unexpected indents).
         attempts: Dict[int, int] = {}
         for _ in range(2 * len(lines) + 1):
             try:
                 return ast.parse("\n".join(lines))
             except SyntaxError as e:
-                lineno = e.lineno
-                if lineno is None or not 1 <= lineno <= len(lines):
+                if e.lineno is None or not 1 <= e.lineno <= len(lines):
                     return None
-                idx = lineno - 1
+                reported = e.lineno - 1
+                blamed = ASTParser._blame_line(lines, reported, e.msg)
+                idx = blamed if attempts.get(blamed, 0) < 2 else reported
                 tries = attempts.get(idx, 0)
                 if tries == 0:
                     line = lines[idx]
                     indent = line[: len(line) - len(line.lstrip())]
-                    lines[idx] = indent + "pass"
+                    # "if 1:" keeps the body of an unfinished try block valid
+                    is_try = re.match(r"\s*try\s*:", line)
+                    lines[idx] = indent + ("if 1:" if is_try else "pass")
                 elif tries == 1:
                     lines[idx] = ""
                 else:
@@ -158,201 +187,201 @@ class ASTParser:
         """Find all cell boundaries in the source code."""
         boundaries = []
         lines = source.split("\n")
+        tree = self._parse_tolerant(source)
+
+        # Lines that continue a multi-line string can't be cell markers
+        inside_string = set()
+        if tree is not None:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.JoinedStr) or (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, (str, bytes))
+                ):
+                    inside_string.update(range(node.lineno + 1, node.end_lineno + 1))
 
         # Find # %% markers
         for i, line in enumerate(lines):
-            if line.strip().startswith("# %%"):
-                try:
-                    title, cell_type, metadata = self.parse_cell_boundary(line)
-                    if title:
-                        metadata = {"title": title} | metadata
-                    boundaries.append(
-                        CellBoundary(
-                            line_no=i + 1,
-                            boundary_type="marker",
-                            title=title,
-                            cell_type=cell_type,
-                            metadata=metadata,
-                        )
+            if i + 1 not in inside_string and MARKER_RE.match(line.strip()):
+                title, cell_type, metadata = self.parse_cell_boundary(line)
+                if title:
+                    metadata = {"title": title} | metadata
+                boundaries.append(
+                    CellBoundary(
+                        line_no=i + 1,
+                        boundary_type="marker",
+                        title=title,
+                        cell_type=cell_type,
+                        metadata=metadata,
                     )
-                except ValueError:
-                    # Skip invalid cell boundaries
-                    continue
+                )
 
-        # Find top-level triple-quoted strings using AST
-        tree = self._parse_tolerant(source)
-        if tree is not None:
-            # Only look at module-level statements, not nested nodes
-            for node in tree.body:
-                if isinstance(node, ast.Expr) and hasattr(node, "lineno"):
-                    # Check for different types of string literals
-                    is_string_literal = False
-
-                    if isinstance(node.value, ast.Constant):
-                        # Regular strings, raw strings, and byte strings
-                        if isinstance(node.value.value, (str, bytes)):
-                            is_string_literal = True
-                    elif isinstance(node.value, ast.JoinedStr):
-                        # F-strings
-                        is_string_literal = True
-
-                    if is_string_literal:
-                        # This is a top-level string - treat as markdown cell
-                        # Extract the string prefix to store in metadata
-                        line = lines[node.lineno - 1]
-                        string_info = self._get_string_info(line)
-                        metadata = {}
-                        if string_info:
-                            prefix, _, _ = string_info
-                            if prefix:
-                                metadata["string_prefix"] = prefix
-
-                        boundaries.append(
-                            CellBoundary(
-                                line_no=node.lineno,
-                                boundary_type="string",
-                                cell_type=CellType.MARKDOWN,
-                                metadata=metadata,
-                            )
-                        )
+        # Find top-level string literals. Only module-level statements count.
+        for node in tree.body if tree is not None else []:
+            if isinstance(node, ast.Expr):
+                boundary = self._string_boundary(node, lines)
+                if boundary is not None:
+                    boundaries.append(boundary)
 
         # Sort boundaries by line number
         boundaries.sort(key=lambda x: x.line_no)
         return boundaries
 
-    def _extract_cell_content(
-        self, start_line: int, end_line: int, boundary_type: str, cell_type: CellType
-    ) -> str:
-        """Extract content for a cell between given line numbers."""
-        if boundary_type == "marker":
-            # For marker boundaries, skip the boundary line itself
-            content_lines = self.source_lines[start_line:end_line]
-        elif boundary_type == "string":
-            # For string boundaries, we need to check if it's an f-string
-            first_line = self.source_lines[start_line - 1]
-            string_info = self._get_string_info(first_line)
+    def _string_boundary(self, node: ast.Expr, lines: List[str]) -> CellBoundary | None:
+        """Build a markdown boundary if the statement is a bare string literal."""
+        value = node.value
+        is_fstring = isinstance(value, ast.JoinedStr)
+        if not is_fstring and not (
+            isinstance(value, ast.Constant) and isinstance(value.value, (str, bytes))
+        ):
+            return None
 
-            if string_info and string_info[0].startswith("f"):
-                # F-string: preserve the entire literal for execution
-                content_lines = self.source_lines[start_line - 1 : end_line]
-            else:
-                # Regular string: extract just the content
-                content_lines = []
-                in_string = False
-                string_delimiter = None
+        # AST column offsets count UTF-8 bytes
+        first = lines[node.lineno - 1].encode()[: node.col_offset]
+        last = lines[node.end_lineno - 1].encode()[node.end_col_offset :].decode()
+        rest = last.strip().lstrip(";").strip()
+        if first.strip() or (rest and not rest.startswith("#")):
+            return None  # shares its line with other code
 
-                for i in range(start_line - 1, min(end_line, len(self.source_lines))):
-                    line = self.source_lines[i]
+        segment = "\n".join(lines[value.lineno - 1 : value.end_lineno]).encode()
+        tail = len(lines[value.end_lineno - 1].encode()) - value.end_col_offset
+        segment = segment[value.col_offset : len(segment) - tail].decode()
 
-                    if not in_string:
-                        # Look for start of string
-                        string_info = self._get_string_info(line)
-                        if string_info:
-                            prefix, string_delimiter, content_start = string_info
-                            in_string = True
-                            # Extract content after opening delimiter
-                            content = line.strip()[content_start:]
-                            if content.endswith(string_delimiter) and len(
-                                content
-                            ) > len(string_delimiter):
-                                # Single line string
-                                content_lines.append(content[: -len(string_delimiter)])
-                                break
-                            elif content:
-                                content_lines.append(content)
-                    else:
-                        # We're inside a string
-                        if line.rstrip().endswith(string_delimiter):
-                            # End of string
-                            content_lines.append(
-                                line.rstrip()[: -len(string_delimiter)]
-                            )
-                            break
-                        else:
-                            content_lines.append(line)
+        info = self._get_string_info(segment.split("\n")[0])
+        prefix, delimiter = info[:2] if info else ("", "")
+
+        if is_fstring:
+            if "f" not in prefix:
+                prefix = "f" + prefix  # concatenation, e.g. "a" f"{b}"
+            # Preserve the entire literal for execution, including parentheses
+            # around an implicit concatenation
+            content = "\n".join(lines[node.lineno - 1 : node.end_lineno])
+            if last.strip():
+                content = content[: len(content) - len(last)]
         else:
-            # Regular code content
-            content_lines = self.source_lines[start_line:end_line]
+            # Use the source text rather than the evaluated string, so that
+            # LaTeX such as $\alpha$ works without a raw string.
+            body = segment[len(prefix) + len(delimiter) : -len(delimiter) or None]
+            unescaped = re.sub(r"\\.", "", body, flags=re.DOTALL)
+            if delimiter and segment.endswith(delimiter) and delimiter not in unescaped:
+                content = body
+            else:
+                # Implicit concatenation
+                content = value.value
+                if isinstance(content, bytes):
+                    content = content.decode("utf-8", "replace")
 
-        return "\n".join(content_lines).strip()
+        return CellBoundary(
+            line_no=node.lineno,
+            boundary_type="string",
+            cell_type=CellType.MARKDOWN,
+            metadata={"string_prefix": prefix} if prefix else {},
+            end_line=node.end_lineno,
+            content=content.strip(),
+        )
 
-    def _find_string_end(self, start_line: int) -> int:
-        """Find the end line of a string that starts at start_line."""
-        line = self.source_lines[start_line - 1]
+    @staticmethod
+    def _split_markdown_body(body: List[str]) -> Tuple[str, int]:
+        """Extract the markdown from the lines following a markdown marker.
 
-        # Get string info (handles all prefixes)
-        string_info = self._get_string_info(line)
-        if not string_info:
-            # Fallback for edge cases
-            return start_line
+        Returns (markdown, n) where n is how many lines the markdown uses. For
+        a commented body, the comment prefix is removed and the markdown ends
+        at the first line of code. A body that doesn't start with a comment is
+        taken verbatim as markdown.
+        """
+        first = next((line for line in body if line.strip()), "")
+        if not first.startswith("#"):
+            return "\n".join(body).strip(), len(body)
 
-        prefix, delimiter, content_start = string_info
+        end = 0
+        while end < len(body) and (body[end].startswith("#") or not body[end].strip()):
+            end += 1
 
-        # Check if it's a single-line string
-        content = line.strip()[content_start:]
-        if content.endswith(delimiter) and len(content) > len(delimiter):
-            return start_line
+        if end < len(body):
+            # A comment block directly above the code, separated from the
+            # markdown by a blank line, documents the code.
+            start = end
+            while start > 0 and body[start - 1].strip():
+                start -= 1
+            if any(line.strip() for line in body[:start]):
+                end = start
 
-        # For single/double quotes, they're usually single-line unless explicitly multiline
-        # Triple quotes are more commonly multiline
-        if delimiter in ('"', "'"):
-            # Single/double quotes are typically single-line strings
-            # If we don't find the closing quote on this line, assume it ends on this line
-            return start_line
+        text = "\n".join(re.sub(r"^# ?", "", line) for line in body[:end])
+        return text.strip(), end
 
-        # Multi-line string (typically triple quotes), find the closing delimiter
-        for i in range(start_line, len(self.source_lines)):
-            if self.source_lines[i].rstrip().endswith(delimiter):
-                return i + 1
+    @staticmethod
+    def _split_leading_prose(body: List[str]) -> Tuple[str, int]:
+        """Extract prose comments that open a code cell as markdown.
 
-        # If we don't find a closing delimiter, assume it goes to the end
-        return len(self.source_lines)
+        The comments must be followed by a blank line or the end of the cell.
+        Commented-out code stays in the code cell. Returns (markdown, n) as
+        _split_markdown_body does, or ("", 0) if there's no prose.
+        """
+        first = next((i for i, line in enumerate(body) if line.strip()), None)
+        if first is None or not body[first].startswith("#"):
+            return "", 0
+        end = first
+        while end < len(body) and body[end].startswith("#"):
+            end += 1
+        if end < len(body) and body[end].strip():
+            return "", 0
+
+        text = "\n".join(re.sub(r"^# ?", "", line) for line in body[first:end])
+        try:
+            if ast.parse(textwrap.dedent(text)).body:
+                return "", 0
+        except (SyntaxError, ValueError):
+            # Unparseable, so prose, unless it's a commented-out magic
+            if re.match(r"\s*[%!]", text):
+                return "", 0
+        return text.strip(), end
 
     def parse(self, input: TextIO) -> Generator[Cell, None, None]:
         """Parse the input and yield Cell objects."""
-        source = input.read()
+        source = input.read().removeprefix("\ufeff").replace("\r\n", "\n")
         self.source_lines = source.split("\n")
-
-        # Find all cell boundaries
         self.cell_boundaries = self._find_cell_boundaries(source)
 
-        # If no boundaries found, treat the entire file as one code cell
-        if not self.cell_boundaries:
-            if source.strip():
-                yield Cell(CellType.CODE, source.strip(), lineno=1)
-            return
-
-        # Process cells between boundaries
-        prev_end = 0
-
-        for i, boundary in enumerate(self.cell_boundaries):
-            # Check if there's content before this boundary
-            if boundary.line_no > prev_end + 1:
-                # There's content before this boundary - create a code cell
-                content = self._extract_cell_content(
-                    prev_end, boundary.line_no - 1, "code", CellType.CODE
+        def code_cell(start: int, end: int, lineno: int, metadata=None):
+            """A code cell from source_lines[start:end], unless it's blank."""
+            content = "\n".join(self.source_lines[start:end]).strip()
+            if content:
+                yield Cell(
+                    CellType.CODE, content, lineno=lineno, metadata=metadata or {}
                 )
-                if content.strip():
-                    yield Cell(CellType.CODE, content, lineno=prev_end + 1)
 
-            # For string boundaries, we need to find where the string ends
-            if boundary.boundary_type == "string":
-                # Find the end of the string
-                string_end = self._find_string_end(boundary.line_no)
-                cell_end = string_end
+        prev_end = 0
+        for i, boundary in enumerate(self.cell_boundaries):
+            # Code between the previous cell and this boundary
+            yield from code_cell(prev_end, boundary.line_no - 1, prev_end + 1)
+
+            if i + 1 < len(self.cell_boundaries):
+                next_start = self.cell_boundaries[i + 1].line_no - 1
             else:
-                # For marker boundaries, determine the end normally
-                if i + 1 < len(self.cell_boundaries):
-                    cell_end = self.cell_boundaries[i + 1].line_no - 1
-                else:
-                    cell_end = len(self.source_lines)
+                next_start = len(self.source_lines)
 
-            # Extract content for this cell
-            content = self._extract_cell_content(
-                boundary.line_no, cell_end, boundary.boundary_type, boundary.cell_type
-            )
+            if boundary.boundary_type == "string":
+                prev_end = boundary.end_line
+                content = boundary.content
+            elif boundary.cell_type == CellType.MARKDOWN:
+                body = self.source_lines[boundary.line_no : next_start]
+                content, used = self._split_markdown_body(body)
+                prev_end = boundary.line_no + used
+            else:
+                start, lineno = boundary.line_no, boundary.line_no
+                metadata = boundary.metadata
+                body = self.source_lines[start:next_start]
+                content, used = self._split_leading_prose(body)
+                if content:
+                    yield Cell(
+                        CellType.MARKDOWN, content, lineno=lineno, metadata=metadata
+                    )
+                    start += used
+                    lineno, metadata = start + 1, None
+                yield from code_cell(start, next_start, lineno, metadata)
+                prev_end = next_start
+                continue
 
-            if content.strip():
+            if content:
                 yield Cell(
                     boundary.cell_type,
                     content,
@@ -360,15 +389,8 @@ class ASTParser:
                     metadata=boundary.metadata,
                 )
 
-            prev_end = cell_end
-
-        # Handle any remaining content after the last boundary
-        if prev_end < len(self.source_lines):
-            content = self._extract_cell_content(
-                prev_end, len(self.source_lines), "code", CellType.CODE
-            )
-            if content.strip():
-                yield Cell(CellType.CODE, content, lineno=prev_end + 1)
+        # Remaining code after the last boundary
+        yield from code_cell(prev_end, len(self.source_lines), prev_end + 1)
 
 
 def parse_ast(input: TextIO) -> Generator[Cell, None, None]:
